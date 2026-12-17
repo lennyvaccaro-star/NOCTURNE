@@ -40,6 +40,16 @@ jobs:
           cp packaging/LISEZMOI.txt "$OUT/"
           cd dist && ditto -c -k --keepParent NOCTURNE NOCTURNE-macOS.zip
 
+      - name: Validate (universal binary + Apple auval)
+        run: |
+          lipo -info dist/NOCTURNE/NOCTURNE.vst3/Contents/MacOS/NOCTURNE
+          lipo -info dist/NOCTURNE/NOCTURNE.component/Contents/MacOS/NOCTURNE
+          mkdir -p ~/Library/Audio/Plug-Ins/Components
+          cp -R dist/NOCTURNE/NOCTURNE.component ~/Library/Audio/Plug-Ins/Components/
+          killall -9 AudioComponentRegistrar || true
+          sleep 3
+          auval -v aumu Noct Velr
+
       - uses: actions/upload-artifact@v4
         with:
           name: NOCTURNE-macOS
