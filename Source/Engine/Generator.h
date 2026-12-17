@@ -15,8 +15,21 @@ int styleDefaultScale (int style);
 
 enum ChordRate   { OnePerBar = 0, TwoPerBar, Mixed, NumChordRates };
 enum ChordRhythm { RhythmAuto = 0, RhythmSustain, RhythmPush, RhythmPulse, RhythmComp, NumChordRhythms };
+enum MelodyMode  { MelodyTopline = 0, MelodyLead, MelodyRiff, NumMelodyModes };
 const char* chordRateName (int);
 const char* chordRhythmName (int);
+const char* melodyModeName (int);
+
+// A chord the user picked by hand for one slot (identified by its start beat).
+// Stored relative to the key / scale so it follows transpositions.
+enum OverrideKind { OverrideDiatonic = 0, OverrideSecondaryDominant, OverrideBorrowed, OverrideTritoneSub };
+struct ChordOverride
+{
+    double start = 0;
+    int kind = OverrideDiatonic;
+    int degree = 0;   // 0-based scale degree (diatonic / borrowed)
+    int variant = 1;  // 0 triad, 1 seventh, 2 ninth, 3 sus, 4 rich (9/11/13)
+};
 
 struct Settings
 {
@@ -32,8 +45,11 @@ struct Settings
     double humanize = 0.3;     // 0..1  timing / velocity / strum
     int melodyOctave = 5;      // melody centred around this octave (C4 = 60)
     bool bass = true;
+    int melodyMode = MelodyTopline;
     uint32_t chordSeed = 1;
     uint32_t melodySeed = 1;
+    uint32_t humanizeSeed = 1;            // re-rolled each time the Humanize knob moves
+    std::vector<ChordOverride> overrides; // hand-picked chords
 };
 
 struct NoteEvent
@@ -49,6 +65,7 @@ struct ChordSlot
     double start = 0, length = 4;
     Chord chord;
     std::string name;
+    bool edited = false;
 };
 
 struct Pattern
@@ -63,4 +80,13 @@ struct Pattern
 };
 
 Pattern generate (const Settings& s);
+
+// Alternatives offered when clicking a chord name
+struct ChordOption
+{
+    std::string group;   // "In key", "Borrowed", "Colour"
+    std::string label;   // e.g. "ii  -  Dm9"
+    ChordOverride ov;
+};
+std::vector<ChordOption> chordOptions (const Settings& s, const Pattern& p, int slotIndex);
 } // namespace nocturne

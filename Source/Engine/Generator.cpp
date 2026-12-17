@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <map>
+#include <cctype>
 
 namespace nocturne
 {
@@ -59,6 +60,7 @@ struct RawSlot
     double start, length;
     int degree;
     Chord chord;
+    bool edited = false;
 };
 
 Chord makeChord (int root, std::vector<int> ivs)
@@ -202,58 +204,6 @@ std::vector<int> upperStructure (const Chord& c, bool hasBass)
 
 //==============================================================================
 // Melody helpers
-struct Onset
-{
-    double pos, len;
-    bool strong;
-};
-
-std::vector<Onset> makeBarRhythm (Rng& r, double density, double sync, bool ending, bool startRest)
-{
-    int n = (int) std::lround (1.0 + density * 6.0 + r.bipolar() * 1.0);
-    n = std::clamp (n, 1, 10);
-    if (ending) n = std::max (1, (int) std::lround (n * 0.6));
-
-    std::vector<double> w (16);
-    for (int i = 0; i < 16; ++i)
-    {
-        const double pos = i * 0.25;
-        if (i % 4 == 0)      w[(size_t) i] = (i == 0 ? 0.9 - sync * 0.4 : 1.0);
-        else if (i % 2 == 0) w[(size_t) i] = 0.55 + sync * 0.25;
-        else                 w[(size_t) i] = 0.12 + sync * 0.6 * (0.3 + density);
-        if (ending && pos > 2.5) w[(size_t) i] = 0;
-        if (startRest && i == 0) w[(size_t) i] = 0;
-    }
-
-    std::vector<double> pos;
-    for (int k = 0; k < n; ++k)
-    {
-        bool any = false;
-        for (double x : w) any = any || x > 0;
-        if (! any) break;
-        int idx = r.weighted (w);
-        pos.push_back (idx * 0.25);
-        w[(size_t) idx] = 0;
-        // neighbours get less likely, which avoids machine-gun 16ths
-        if (idx > 0)  w[(size_t) idx - 1] *= 0.6;
-        if (idx < 15) w[(size_t) idx + 1] *= 0.6;
-    }
-    std::sort (pos.begin(), pos.end());
-
-    std::vector<Onset> out;
-    for (size_t i = 0; i < pos.size(); ++i)
-    {
-        double next = (i + 1 < pos.size()) ? pos[i + 1] : 4.0;
-        double len = next - pos[i];
-        if (i + 1 == pos.size())
-            len = ending ? std::max (0.5, 3.75 - pos[i]) : std::min (len, pos[i] < 3.0 ? 1.5 : 4.0 - pos[i]);
-        const double frac = pos[i] - std::floor (pos[i]);
-        const bool strong = (frac == 0.0 && (pos[i] == 0.0 || pos[i] == 2.0)) || len >= 0.75 || i == 0;
-        out.push_back ({ pos[i], len, strong });
-    }
-    return out;
-}
-
 struct ScaleMap
 {
     std::vector<int> pitches; // every MIDI pitch in the scale
@@ -261,8 +211,15 @@ struct ScaleMap
     ScaleMap (int key, int scale)
     {
         const auto& sc = scaleIntervals (scale);
+        build (key, std::vector<int> (sc.begin(), sc.end()));
+    }
+
+    ScaleMap (int key, const std::vector<int>& ivs) { build (key, ivs); }
+
+    void build (int key, const std::vector<int>& ivs)
+    {
         for (int p = 0; p < 128; ++p)
-            for (int iv : sc)
+            for (int iv : ivs)
                 if (pcMod (p - key) == iv) { pitches.push_back (p); break; }
     }
 
@@ -297,25 +254,6 @@ double toneWeight (const Chord& c, int pitch)
     }
 }
 
-int pickChordTone (const Chord& c, int near, int dir, int lo, int hi, Rng& r, bool stable)
-{
-    const double target = near + dir * r.uniform (1.0, 4.0);
-    std::vector<int> cands;
-    std::vector<double> w;
-    for (int p = lo; p <= hi; ++p)
-    {
-        if (! c.hasPc (p)) continue;
-        int rel = pcMod (p - c.root);
-        if (stable && ! (rel == 0 || rel == 3 || rel == 4 || rel == 7)) continue;
-        double wt = std::exp (-std::abs (p - target) / 2.5) * std::max (0.05, toneWeight (c, p));
-        if (p == near) wt *= 0.6;
-        cands.push_back (p);
-        w.push_back (wt);
-    }
-    if (cands.empty()) return std::clamp (near, lo, hi);
-    return cands[(size_t) r.weighted (w)];
-}
-
 int nearestChordTone (const Chord& c, int p, int lo, int hi)
 {
     for (int d = 0; d < 12; ++d)
@@ -326,26 +264,510 @@ int nearestChordTone (const Chord& c, int p, int lo, int hi)
     return p;
 }
 
-void applyFeel (std::vector<NoteEvent>& ev, double swing, double humanize, Rng& r)
+struct Feel
+{
+    double laidBack;  // beats behind the grid at Humanize 100 %
+    double jitter;    // +/- random timing
+    double spread;    // extra random delay per note (chord notes don't start together)
+    double velAmt;    // +/- velocity
+    double lenAmt;    // +/- length ratio
+};
+
+void applyFeel (std::vector<NoteEvent>& ev, double swing, double humanize, const Feel& f, Rng& r)
 {
     for (auto& e : ev)
     {
+        // swing: off-beat 8ths up to a triplet feel, off-beat 16ths half as much
         const double frac = e.start - std::floor (e.start);
-        if (std::abs (frac - 0.25) < 0.01 || std::abs (frac - 0.75) < 0.01)
-        {
-            const double d = swing * (1.0 / 12.0);
-            e.start += d;
-            e.length = std::max (0.06, e.length - d);
-        }
-        e.start += humanize * 0.02 * r.bipolar();
-        e.length *= 1.0 + humanize * 0.05 * r.bipolar();
-        e.velocity += (int) std::lround (humanize * 12.0 * r.bipolar());
+        double shift = 0.0;
+        if (std::abs (frac - 0.5) < 0.01)                                     shift = swing / 6.0;
+        else if (std::abs (frac - 0.25) < 0.01 || std::abs (frac - 0.75) < 0.01) shift = swing / 12.0;
+        e.start += shift;
+        e.length = std::max (0.06, e.length - shift);
+
+        // humanize: laid back + random
+        e.start += humanize * (f.laidBack + f.jitter * r.bipolar() + f.spread * r.uniform());
+        e.length *= 1.0 + humanize * f.lenAmt * r.bipolar();
+        e.length = std::max (0.06, e.length);
+        e.velocity += (int) std::lround (humanize * f.velAmt * r.bipolar());
         e.velocity = std::clamp (e.velocity, 1, 127);
         e.start = std::max (0.0, e.start);
     }
     std::sort (ev.begin(), ev.end(), [] (const NoteEvent& a, const NoteEvent& b) {
         return a.start < b.start || (a.start == b.start && a.pitch < b.pitch);
     });
+}
+
+//==============================================================================
+// Hand-picked chords
+ExtensionChoice extFromVariant (int v)
+{
+    ExtensionChoice e;
+    e.seventh    = v >= 1;
+    e.ninth      = (v == 2 || v == 3 || v == 4);
+    e.sus        = (v == 3);
+    e.eleventh   = (v == 4);
+    e.thirteenth = (v == 4);
+    return e;
+}
+
+Chord buildOverride (const Settings& s, const ChordOverride& ov, const Chord& next)
+{
+    switch (ov.kind)
+    {
+        case OverrideBorrowed:
+            return diatonicChord (s.key, scaleIsMinorish (s.scale) ? Major : Minor, ov.degree, extFromVariant (ov.variant));
+        case OverrideSecondaryDominant:
+            if (ov.variant == 0) return makeChord (next.root + 7, { 0, 4, 7, 10 });
+            return dominantOf (next, ov.variant >= 2 ? 0.9 : 0.2);
+        case OverrideTritoneSub:
+            return makeChord (next.root + 1, { 0, 4, 7, 10, 14 }); // bII9 -> next
+        default:
+            return diatonicChord (s.key, s.scale, ov.degree, extFromVariant (ov.variant));
+    }
+}
+
+//==============================================================================
+// Melody v2: phrases, real rhythm cells, contour, hook repetition
+using Cell = std::vector<std::pair<double, double>>; // (position in the bar, length) in beats
+
+const std::vector<Cell>& toplineCallCells()
+{
+    static const std::vector<Cell> c = {
+        { { 0.5, 0.25 }, { 0.75, 0.25 }, { 1.0, 0.5 }, { 1.5, 0.5 }, { 2.0, 1.0 }, { 3.25, 0.25 }, { 3.5, 0.5 } },
+        { { 0.25, 0.25 }, { 0.5, 0.5 }, { 1.0, 0.75 }, { 1.75, 0.25 }, { 2.0, 0.5 }, { 2.5, 1.5 } },
+        { { 0.0, 0.5 }, { 0.5, 0.25 }, { 0.75, 0.75 }, { 1.5, 0.5 }, { 2.0, 2.0 } },
+        { { 0.5, 1.0 }, { 1.5, 0.5 }, { 2.0, 2.0 } },
+        { { 0.0, 0.25 }, { 0.25, 0.25 }, { 0.5, 0.25 }, { 0.75, 0.25 }, { 1.0, 0.5 }, { 1.5, 0.25 }, { 1.75, 0.75 }, { 2.5, 0.5 }, { 3.0, 1.0 } },
+        { { 0.75, 0.75 }, { 1.5, 0.25 }, { 1.75, 0.75 }, { 2.5, 0.5 }, { 3.0, 1.0 } },
+        { { 0.0, 0.75 }, { 0.75, 0.25 }, { 1.0, 0.5 }, { 1.5, 0.5 }, { 2.0, 0.25 }, { 2.25, 0.25 }, { 2.5, 1.5 } },
+        { { 0.25, 0.25 }, { 0.5, 0.25 }, { 0.75, 0.25 }, { 1.0, 1.0 }, { 2.25, 0.25 }, { 2.5, 0.25 }, { 2.75, 0.25 }, { 3.0, 1.0 } },
+    };
+    return c;
+}
+
+const std::vector<Cell>& toplineEndCells()
+{
+    static const std::vector<Cell> c = {
+        { { 0.0, 0.5 }, { 0.5, 0.5 }, { 1.0, 1.5 } },
+        { { 0.25, 0.25 }, { 0.5, 0.25 }, { 0.75, 0.75 }, { 1.5, 2.0 } },
+        { { 0.0, 1.5 }, { 1.5, 0.5 }, { 2.0, 1.5 } },
+        { { 0.5, 0.25 }, { 0.75, 0.25 }, { 1.0, 0.5 }, { 1.5, 0.5 }, { 2.0, 1.5 } },
+        { { 0.0, 2.5 } },
+        { { 0.0, 0.25 }, { 0.25, 0.25 }, { 0.5, 0.5 }, { 1.0, 0.25 }, { 1.25, 0.25 }, { 1.5, 0.5 }, { 2.0, 1.5 } },
+        { { 0.0, 0.5 }, { 0.75, 0.25 }, { 1.0, 2.0 } },
+    };
+    return c;
+}
+
+const std::vector<Cell>& leadCells()
+{
+    static const std::vector<Cell> c = {
+        { { 0, .5 }, { .5, .25 }, { .75, .25 }, { 1, .5 }, { 1.5, .5 }, { 2, .75 }, { 2.75, .25 }, { 3, .5 }, { 3.5, .5 } },
+        { { 0, .25 }, { .25, .25 }, { .5, .5 }, { 1, .25 }, { 1.25, .25 }, { 1.5, 1 }, { 2.5, .25 }, { 2.75, .25 }, { 3, 1 } },
+        { { .5, .5 }, { 1, .5 }, { 1.5, .25 }, { 1.75, .75 }, { 2.5, .5 }, { 3, .5 }, { 3.5, .5 } },
+        { { 0, .75 }, { .75, .75 }, { 1.5, .5 }, { 2, .25 }, { 2.25, .25 }, { 2.5, .5 }, { 3, 1 } },
+        { { 0, 1 }, { 1, .5 }, { 1.5, .5 }, { 2, 2 } },
+        { { 0, .25 }, { .25, .25 }, { .5, .25 }, { .75, .25 }, { 1, .5 }, { 1.5, .25 }, { 1.75, .25 }, { 2, .5 }, { 2.5, .25 }, { 2.75, .25 }, { 3, .5 }, { 3.5, .5 } },
+    };
+    return c;
+}
+
+const std::vector<Cell>& riffRhythms()
+{
+    static const std::vector<Cell> c = {
+        { { 0, .75 }, { .75, .75 }, { 1.5, .5 }, { 2, .75 }, { 2.75, .75 }, { 3.5, .5 } },                            // 3-3-2 x2
+        { { 0, .5 }, { .5, .5 }, { 1, .5 }, { 1.5, .5 }, { 2, .5 }, { 2.5, .5 }, { 3, .5 }, { 3.5, .5 } },            // straight 8ths
+        { { 0, .5 }, { .75, .25 }, { 1, .5 }, { 1.5, .5 }, { 2, .5 }, { 2.75, .25 }, { 3, .5 }, { 3.5, .5 } },
+        { { 0, .25 }, { .25, .25 }, { .5, .5 }, { 1, .25 }, { 1.25, .25 }, { 1.5, .5 }, { 2, .25 }, { 2.25, .25 }, { 2.5, .5 }, { 3, .25 }, { 3.25, .25 }, { 3.5, .5 } },
+        { { 0, .25 }, { .25, .25 }, { .5, .25 }, { .75, .25 }, { 1, .25 }, { 1.25, .25 }, { 1.5, .25 }, { 1.75, .25 },
+          { 2, .25 }, { 2.25, .25 }, { 2.5, .25 }, { 2.75, .25 }, { 3, .25 }, { 3.25, .25 }, { 3.5, .25 }, { 3.75, .25 } }, // 16ths
+        { { 0, 1 }, { 1, .5 }, { 1.5, 1 }, { 2.5, .5 }, { 3, 1 } },                                                    // slow
+    };
+    return c;
+}
+
+int pickCell (const std::vector<Cell>& cells, double density, Rng& r, int avoid = -1)
+{
+    const double target = 2.0 + density * 8.0;
+    std::vector<double> w;
+    for (size_t i = 0; i < cells.size(); ++i)
+    {
+        double wt = std::exp (-std::abs ((double) cells[i].size() - target) / 1.6);
+        if ((int) i == avoid) wt *= 0.1;
+        w.push_back (wt);
+    }
+    return r.weighted (w);
+}
+
+struct MelodyCtx
+{
+    const Pattern& pat;
+    ScaleMap full, pent;
+    int centre, lo, hi;
+    Rng& r;
+
+    const Chord& chordAt (double t) const
+    {
+        t = std::fmod (t, pat.lengthBeats);
+        if (t < 0) t += pat.lengthBeats;
+        for (const auto& sl : pat.chords)
+            if (t >= sl.start && t < sl.start + sl.length) return sl.chord;
+        return pat.chords.back().chord;
+    }
+
+    // chord for a note: a long note just before a change belongs to the next chord (anticipation)
+    const Chord& chordFor (double t, double len) const
+    {
+        const Chord& a = chordAt (t);
+        if (len >= 0.75)
+        {
+            const Chord& b = chordAt (t + 0.5);
+            if (&a != &b) return b;
+        }
+        return a;
+    }
+};
+
+enum EndMode { EndNone = 0, EndOpen, EndStable };
+
+int strongPitch (MelodyCtx& m, const Chord& c, int prev, double desired, int maxLeap, int endMode)
+{
+    std::vector<int> cands;
+    std::vector<double> w;
+    for (int p = m.lo; p <= m.hi; ++p)
+    {
+        if (! c.hasPc (p)) continue;
+        const int rel = pcMod (p - c.root);
+        if (endMode == EndStable && ! (rel == 0 || rel == 3 || rel == 4 || rel == 7)) continue;
+        if (endMode == EndOpen && ! (rel == 7 || rel == 2 || rel == 3 || rel == 4 || rel == 10 || rel == 11)) continue;
+        const int leap = std::abs (p - prev);
+        const double dw = (endMode == EndStable) ? 0.9 : 0.45; // phrase endings really land where the contour says
+        double score = std::abs (p - desired) * dw + leap * 0.3 - toneWeight (c, p) * 1.2;
+        if (leap > maxLeap) score += (leap - maxLeap) * 1.5;
+        if (p == prev) score += 1.0;
+        cands.push_back (p);
+        w.push_back (std::exp (-score * 1.3));
+    }
+    if (cands.empty()) return nearestChordTone (c, std::clamp ((int) std::lround (desired), m.lo, m.hi), m.lo, m.hi);
+    return cands[(size_t) m.r.weighted (w)];
+}
+
+int weakPitch (MelodyCtx& m, int prev, double desired, bool pent)
+{
+    const ScaleMap& sm = pent ? m.pent : m.full;
+    const double diff = desired - prev;
+    int step = diff > 1.0 ? 1 : (diff < -1.0 ? -1 : (m.r.chance (0.5) ? 1 : -1));
+    if (std::abs (diff) > 6.0 && m.r.chance (0.35)) step *= 2;
+    int p = sm.step (prev, step);
+    if (p > m.hi || p < m.lo) p = sm.step (prev, -step);
+    return p;
+}
+
+double contour (int type, double phase)
+{
+    const double pi = 3.14159265358979;
+    switch (type)
+    {
+        case 0:  return -1.0 + 6.0 * std::sin (pi * std::min (1.0, phase * 1.25)); // arch
+        case 1:  return 5.0 - 9.0 * phase;                                        // falling (very R&B)
+        default: return 1.0 + 7.0 * std::sin (pi * phase);                        // rise and fall
+    }
+}
+
+// Generates pitches for one bar of rhythm
+std::vector<int> genCellPitches (MelodyCtx& m, const Cell& cell, double barStart, double phaseOffset, double phaseSpan,
+                                 int type, double bias, int endMode, int& prev, bool pent, int maxLeap, double repeatProb,
+                                 double chrom)
+{
+    std::vector<int> out;
+    for (size_t j = 0; j < cell.size(); ++j)
+    {
+        const double pos = cell[j].first, len = cell[j].second;
+        const double t = barStart + pos;
+        const double phase = phaseOffset + (pos / 4.0) * phaseSpan;
+        const double desired = m.centre + bias + contour (type, phase);
+        const double frac = pos - std::floor (pos);
+        const bool last = (j + 1 == cell.size());
+        const bool strong = frac < 1.0e-9 || len >= 0.75 || j == 0 || (last && endMode != EndNone);
+        const Chord& c = m.chordFor (t, len);
+
+        int p;
+        if (strong)
+            p = strongPitch (m, c, prev, last && endMode == EndStable ? desired - 2.0 : desired, maxLeap, last ? endMode : EndNone);
+        else if (len <= 0.5 && m.r.chance (repeatProb))
+            p = prev; // repeated syllable
+        else
+        {
+            p = weakPitch (m, prev, desired, pent);
+            // chromatic approach into the next strong note
+            if (j + 1 < cell.size() && m.r.chance (chrom))
+            {
+                const double nfrac = cell[j + 1].first - std::floor (cell[j + 1].first);
+                if (nfrac < 1.0e-9 || cell[j + 1].second >= 0.75)
+                {
+                    const Chord& nc = m.chordFor (barStart + cell[j + 1].first, cell[j + 1].second);
+                    const int target = nearestChordTone (nc, (int) std::lround (desired), m.lo, m.hi);
+                    if (std::abs (target - prev) <= 4) p = target - 1;
+                }
+            }
+        }
+        p = std::clamp (p, m.lo, m.hi);
+
+        // never the same note three times in a row: move to the next chord tone in the contour direction
+        if (out.size() >= 2 && p == out[out.size() - 1] && p == out[out.size() - 2])
+        {
+            const int dir = (desired >= p) ? 1 : -1;
+            int q = p;
+            for (int d = 1; d <= 7; ++d)
+            {
+                const int cand = p + dir * d;
+                if (cand < m.lo || cand > m.hi) continue;
+                const auto& scl = (pent ? m.pent : m.full).pitches;
+                const bool ok = strong ? c.hasPc (cand)
+                                       : (std::find (scl.begin(), scl.end(), cand) != scl.end() && ! isAvoidNote (pcMod (cand), c));
+                if (ok) { q = cand; break; }
+            }
+            if (q == p) q = (pent ? m.pent : m.full).step (p, -dir);
+            p = std::clamp (q, m.lo, m.hi);
+        }
+        out.push_back (p);
+        prev = p;
+    }
+    return out;
+}
+
+// Re-use a bar of pitches on new chords: keep the shape, fix the strong notes
+std::vector<int> refit (MelodyCtx& m, const Cell& cell, const std::vector<int>& src, double barStart, int shiftSteps, bool pent)
+{
+    const ScaleMap& sm = pent ? m.pent : m.full;
+    std::vector<int> out;
+    for (size_t j = 0; j < cell.size() && j < src.size(); ++j)
+    {
+        int p = shiftSteps != 0 ? sm.step (src[j], shiftSteps) : src[j];
+        if (j > 0)
+        {
+            // keep the original interval shape: choose the octave closest to the intended move
+            const int want = out.back() + (src[j] - src[j - 1]);
+            while (p - want > 6) p -= 12;
+            while (want - p > 6) p += 12;
+        }
+        while (p > m.hi + 2) p -= 12;
+        while (p < m.lo - 2) p += 12;
+        const double len = cell[j].second;
+        const double frac = cell[j].first - std::floor (cell[j].first);
+        const Chord& c = m.chordFor (barStart + cell[j].first, len);
+        const bool strong = frac < 1.0e-9 || len >= 0.75;
+        if ((strong && ! c.hasPc (p) && len >= 0.5) || isAvoidNote (pcMod (p), c))
+            p = nearestChordTone (c, p, m.lo, m.hi);
+        out.push_back (p);
+    }
+    return out;
+}
+
+void emit (Pattern& pat, const Cell& cell, const std::vector<int>& pitches, double barStart, double legato, int strongVel, int weakVel)
+{
+    for (size_t j = 0; j < cell.size() && j < pitches.size(); ++j)
+    {
+        const double pos = cell[j].first;
+        const double frac = pos - std::floor (pos);
+        NoteEvent e;
+        e.pitch = pitches[j];
+        e.start = barStart + pos;
+        e.length = std::max (0.1, cell[j].second * legato);
+        e.velocity = (frac < 1.0e-9 || cell[j].second >= 0.75) ? strongVel : weakVel;
+        if (j == 0) e.velocity += 4;
+        pat.melody.push_back (e);
+    }
+}
+
+void toplineMelody (const Settings& s, const StyleProfile& st, Pattern& pat, MelodyCtx& m)
+{
+    const int nPh = std::max (1, s.bars / 2);
+    std::vector<int> labels; // 0 = A, 1 = A', 2 = B
+    if (nPh == 1)      labels = { 0 };
+    else if (nPh == 2) labels = { 0, 1 };
+    else               labels = { 0, 1, 2, 1 };
+
+    const auto& calls = toplineCallCells();
+    const auto& ends = toplineEndCells();
+    const int callA = pickCell (calls, s.density, m.r);
+    const int endA = pickCell (ends, s.density, m.r);
+    const int endA2 = pickCell (ends, s.density, m.r, endA);
+    const int callB = pickCell (calls, std::min (1.0, s.density + 0.2), m.r, callA);
+    const int endB = pickCell (ends, s.density, m.r, endA);
+    const int typeA = m.r.chance (0.55) ? 1 : 0;
+
+    std::vector<int> bar1A;
+    int prev = m.centre;
+    for (int ph = 0; ph < nPh; ++ph)
+    {
+        const int label = labels[(size_t) ph];
+        const double bar1 = ph * 8.0, bar2 = bar1 + 4.0;
+        const bool final = (ph == nPh - 1);
+        const int type = (label == 2) ? 2 : typeA;
+        const double bias = (label == 2) ? 3.0 : 0.0;
+
+        const Cell& c1 = calls[(size_t) (label == 2 ? callB : callA)];
+        const Cell& c2 = ends[(size_t) (label == 0 ? endA : (label == 2 ? endB : endA2))];
+
+        std::vector<int> p1;
+        if (label == 1 && ! bar1A.empty())
+            p1 = refit (m, c1, bar1A, bar1, 0, true); // the hook comes back
+        else
+            p1 = genCellPitches (m, c1, bar1, 0.0, 0.5, type, bias, EndNone, prev, true, 7, 0.18, st.chrom * 0.4);
+        if (label == 0) bar1A = p1;
+        if (! p1.empty()) prev = p1.back();
+
+        const int endMode = (final || label == 1) ? EndStable : EndOpen;
+        auto p2 = genCellPitches (m, c2, bar2, 0.5, 0.5, type, bias, endMode, prev, true, 7, 0.15, st.chrom * 0.4);
+
+        emit (pat, c1, p1, bar1, 0.92, 96, 82);
+        emit (pat, c2, p2, bar2, 0.92, 94, 80);
+    }
+
+    // pick-up notes leading into a phrase, when there is room before it
+    std::vector<NoteEvent> pickups;
+    const double L = pat.lengthBeats;
+    for (int ph = 0; ph < nPh; ++ph)
+    {
+        const double P = ph * 8.0;
+        double wStart = P - 0.6, wEnd = P;
+        if (wStart < 0) { wStart += L; wEnd += L; }
+        bool free = true, hasFirst = false;
+        int first = m.centre;
+        double firstStart = 1e9;
+        for (const auto& n : pat.melody)
+        {
+            if (n.start < wEnd && n.start + n.length > wStart) free = false;
+            if (n.start >= P && n.start < P + 2.0 && n.start < firstStart) { firstStart = n.start; first = n.pitch; hasFirst = true; }
+        }
+        if (! free || ! hasFirst || ! m.r.chance (0.35 + 0.4 * s.density)) continue;
+        const int dir = m.r.chance (0.6) ? -1 : 1;
+        const int p2 = m.pent.step (first, dir);
+        const int p1 = m.pent.step (p2, dir);
+        const double t2 = std::fmod (P - 0.25 + L, L), t1 = std::fmod (P - 0.5 + L, L);
+        pickups.push_back ({ std::clamp (p1, m.lo, m.hi), t1, 0.22, 78 });
+        pickups.push_back ({ std::clamp (p2, m.lo, m.hi), t2, 0.22, 82 });
+    }
+    pat.melody.insert (pat.melody.end(), pickups.begin(), pickups.end());
+}
+
+void leadMelody (const Settings& s, const StyleProfile& st, Pattern& pat, MelodyCtx& m)
+{
+    const auto& cells = leadCells();
+    const auto& ends = toplineEndCells();
+    const int motif = pickCell (cells, s.density, m.r);
+    const int endC = pickCell (ends, s.density, m.r);
+    const int endC2 = pickCell (ends, s.density, m.r, endC);
+    static const int shifts[] = { -2, -1, 1, 2, 3 };
+    const int seq1 = shifts[m.r.range (5)];
+    int seq2 = shifts[m.r.range (5)];
+    if (seq2 == seq1) seq2 = -seq1;
+
+    // bar labels: 0 motif, 1 sequence, 2 sequence-2, 3 ending, 4 final ending
+    std::vector<int> plan;
+    if (s.bars == 2)      plan = { 0, 4 };
+    else if (s.bars == 4) plan = { 0, 1, 0, 4 };
+    else                  plan = { 0, 1, 0, 3, 0, 2, 0, 4 };
+
+    std::vector<int> motifPitches;
+    int prev = m.centre;
+    const int type = m.r.chance (0.5) ? 0 : 2;
+    for (int b = 0; b < (int) plan.size(); ++b)
+    {
+        const double bs = b * 4.0;
+        const int lab = plan[(size_t) b];
+        if (lab == 3 || lab == 4)
+        {
+            const Cell& c = ends[(size_t) (lab == 4 ? endC2 : endC)];
+            auto p = genCellPitches (m, c, bs, 0.6, 0.4, 1, 0.0, lab == 4 ? EndStable : EndOpen, prev, false, 9, 0.1, st.chrom * 0.6);
+            emit (pat, c, p, bs, 0.85, 96, 80);
+            continue;
+        }
+        const Cell& c = cells[(size_t) motif];
+        std::vector<int> p;
+        if (motifPitches.empty())
+        {
+            p = genCellPitches (m, c, bs, 0.0, 1.0, type, 0.0, EndNone, prev, false, 9, 0.12, st.chrom * 0.6);
+            motifPitches = p;
+        }
+        else
+            p = refit (m, c, motifPitches, bs, lab == 0 ? 0 : (lab == 1 ? seq1 : seq2), false);
+        if (! p.empty()) prev = p.back();
+        emit (pat, c, p, bs, 0.85, 98, 82);
+    }
+}
+
+void riffMelody (const Settings& s, const StyleProfile&, Pattern& pat, MelodyCtx& m)
+{
+    const auto& rhythms = riffRhythms();
+    const int rid = pickCell (rhythms, s.density, m.r);
+    static const std::vector<std::vector<int>> patterns = {
+        { 0, 1, 2, 3 }, { 0, 2, 1, 3 }, { 0, 1, 2, 1 }, { 2, 1, 0, 1 }, { 0, 3, 2, 1 },
+        { 0, 1, 2, 3, 4, 3, 2, 1 }, { 0, 0, 2, 1 }, { 0, 2, 4, 2 }, { 3, 2, 0, 2 }
+    };
+    const auto& pt = patterns[(size_t) m.r.range ((int) patterns.size())];
+    const Cell& cell = rhythms[(size_t) rid];
+
+    for (int b = 0; b < s.bars; ++b)
+    {
+        const double bs = b * 4.0;
+        const bool fill = (b % 4 == 3);
+        for (size_t j = 0; j < cell.size(); ++j)
+        {
+            const double t = bs + cell[j].first;
+            const Chord& c = m.chordAt (t);
+            std::vector<int> tones;
+            for (int p = m.centre - 6; p <= m.centre + 14 && tones.size() < 8; ++p)
+                if (c.hasPc (p)) tones.push_back (p);
+            if (tones.empty()) continue;
+            size_t idx = (size_t) pt[j % pt.size()];
+            if (fill && j >= cell.size() / 2) idx = (size_t) pt[(pt.size() - 1 - j % pt.size())] + 1; // variation at the end of each 4 bars
+            NoteEvent e;
+            e.pitch = tones[idx % tones.size()];
+            e.start = t;
+            e.length = std::max (0.1, cell[j].second * 0.8);
+            const double frac = cell[j].first - std::floor (cell[j].first);
+            e.velocity = (j == 0) ? 98 : (frac < 1.0e-9 ? 88 : 74);
+            pat.melody.push_back (e);
+        }
+    }
+}
+
+void generateMelody (const Settings& s, const StyleProfile& st, Pattern& pat, Rng& rm)
+{
+    const auto& sc = scaleIntervals (s.scale);
+    const std::vector<int> pentIvs = (sc[2] == 3) ? std::vector<int> { sc[0], sc[2], sc[3], sc[4], sc[6] }
+                                                  : std::vector<int> { sc[0], sc[1], sc[2], sc[4], sc[5] };
+    const int centre = 12 * (s.melodyOctave + 1) + 4; // octave 5 -> E5
+    const int range = (s.melodyMode == MelodyLead) ? 10 : 8;
+
+    MelodyCtx m { pat, ScaleMap (s.key, s.scale), ScaleMap (s.key, pentIvs), centre, centre - range, centre + range, rm };
+
+    if (s.melodyMode == MelodyLead)      leadMelody (s, st, pat, m);
+    else if (s.melodyMode == MelodyRiff) riffMelody (s, st, pat, m);
+    else                                 toplineMelody (s, st, pat, m);
+
+    std::sort (pat.melody.begin(), pat.melody.end(), [] (const NoteEvent& a, const NoteEvent& b) { return a.start < b.start; });
+
+    // a held note must never rub against the chord under it
+    for (auto& e : pat.melody)
+    {
+        if (e.length < 0.4) continue;
+        const Chord& a = m.chordAt (e.start);
+        const Chord& b = m.chordAt (e.start + std::min (e.length, 0.6));
+        const Chord& main = (e.length > 0.6 && &a != &b) ? b : a;
+        if (isAvoidNote (pcMod (e.pitch), a) || isAvoidNote (pcMod (e.pitch), b))
+        {
+            int fixed = -1;
+            for (int d = 0; d < 12 && fixed < 0; ++d)
+                for (int p : { e.pitch - d, e.pitch + d })
+                    if (p >= m.lo && p <= m.hi && main.hasPc (p)
+                        && ! isAvoidNote (pcMod (p), a) && ! isAvoidNote (pcMod (p), b)) { fixed = p; break; }
+            e.pitch = fixed >= 0 ? fixed : nearestChordTone (main, e.pitch, m.lo, m.hi);
+        }
+    }
 }
 } // namespace
 
@@ -383,7 +805,7 @@ Pattern generate (const Settings& in)
     Rng rc ((uint64_t) s.chordSeed * 7919ULL + (uint64_t) s.style * 131ULL);   // progression
     Rng rv ((uint64_t) s.chordSeed * 104729ULL + 77ULL);                       // voicing / rhythm
     Rng rm ((uint64_t) s.melodySeed * 15485863ULL + 3ULL);                     // melody
-    Rng rh ((uint64_t) s.melodySeed * 32452843ULL + (uint64_t) s.chordSeed);   // humanize
+    Rng rh ((uint64_t) s.humanizeSeed * 32452843ULL + 11ULL);                 // humanize (own dice)
 
     Pattern pat;
     pat.lengthBeats = s.bars * 4.0;
@@ -513,8 +935,22 @@ Pattern generate (const Settings& in)
         slots = out;
     }
 
+    // 3b. Hand-picked chords (diatonic / borrowed first, then the ones that depend on the next chord)
+    for (int pass = 0; pass < 2; ++pass)
+        for (const auto& ov : s.overrides)
+        {
+            const bool dependsOnNext = (ov.kind == OverrideSecondaryDominant || ov.kind == OverrideTritoneSub);
+            if (dependsOnNext != (pass == 1)) continue;
+            for (size_t i = 0; i < slots.size(); ++i)
+                if (std::abs (slots[i].start - ov.start) < 1.0e-6)
+                {
+                    slots[i].chord = buildOverride (s, ov, slots[(i + 1) % slots.size()].chord);
+                    slots[i].edited = true;
+                }
+        }
+
     for (auto& sl : slots)
-        pat.chords.push_back ({ sl.start, sl.length, sl.chord, sl.chord.name (pat.useFlats) });
+        pat.chords.push_back ({ sl.start, sl.length, sl.chord, sl.chord.name (pat.useFlats), sl.edited });
 
     //==========================================================================
     // 4. Chord rhythm (hits)
@@ -641,8 +1077,8 @@ Pattern generate (const Settings& in)
         {
             NoteEvent e;
             e.pitch = v[n];
-            e.start = h.start + (double) n * s.humanize * 0.015; // gentle roll / strum
-            e.length = std::max (0.1, h.len * 0.97 - (double) n * s.humanize * 0.015);
+            e.start = h.start;
+            e.length = std::max (0.1, h.len * 0.97);
             e.velocity = baseVel + (n + 1 == v.size() ? 6 : 0);
             pat.chordNotes.push_back (e);
         }
@@ -671,176 +1107,13 @@ Pattern generate (const Settings& in)
 
     //==========================================================================
     // 6. Melody
-    {
-        const ScaleMap sm (s.key, s.scale);
-        const int centre = 12 * (s.melodyOctave + 1) + 4; // e.g. octave 5 -> E5
-        const int lo = centre - 9, hi = centre + 9;
-
-        auto chordAt = [&] (double t) -> const Chord& {
-            t = std::fmod (t, pat.lengthBeats);
-            for (const auto& sl : pat.chords)
-                if (t >= sl.start && t < sl.start + sl.length) return sl.chord;
-            return pat.chords.back().chord;
-        };
-
-        // Bar plan: which rhythm each bar re-uses (repetition = hooks)
-        std::vector<int> plan;
-        if (s.bars == 2)      plan = { 0, 2 };
-        else if (s.bars == 4) plan = { 0, 1, 0, 2 };
-        else                  plan = { 0, 1, 0, 2, 0, 1, 3, 4 };
-
-        std::map<int, std::vector<Onset>> rhythms;
-        for (int id : plan)
-            if (! rhythms.count (id))
-            {
-                const bool ending = (id == 2 || id == 4);
-                const bool startRest = rm.chance (st.rest);
-                rhythms[id] = makeBarRhythm (rm, s.density, st.sync, ending, startRest);
-            }
-
-        struct MotifNote { int scaleOffset; };
-        std::map<int, std::vector<int>> motifs; // rhythm id -> scale offsets from first note
-        std::map<int, int> motifFirst;          // rhythm id -> first pitch
-
-        int prev = pickChordTone (chordAt (0), centre, 0, lo, hi, rm, false);
-        int dir = rm.chance (0.5) ? 1 : -1;
-
-        for (int b = 0; b < (int) plan.size(); ++b)
-        {
-            const int id = plan[(size_t) b];
-            const auto& rhy = rhythms[id];
-            const double barStart = b * 4.0;
-            const bool lastBar = (b + 1 == (int) plan.size());
-            std::vector<int> pitches (rhy.size(), -1);
-
-            const bool repeat = motifs.count (id) && ! motifs[id].empty() && rm.chance (0.8);
-            const double uDir = rm.uniform();
-            dir = (uDir < 0.5) ? 1 : -1;
-            if (prev > hi - 4) dir = -1;
-            if (prev < lo + 4) dir = 1;
-
-            if (repeat)
-            {
-                // Re-use the motif shape, re-fitted to the current chords
-                const auto& shape = motifs[id];
-                const Chord& c0 = chordAt (barStart + rhy[0].pos);
-                int first = nearestChordTone (c0, motifFirst[id], lo, hi);
-                int baseIdx = sm.indexOf (first);
-                for (size_t j = 0; j < rhy.size() && j < shape.size(); ++j)
-                {
-                    int idx = baseIdx + shape[j];
-                    if (j > 0 && rm.chance (0.18)) idx += rm.chance (0.5) ? 1 : -1; // small variation
-                    int p = sm.pitches[(size_t) std::clamp (idx, 0, (int) sm.pitches.size() - 1)];
-                    while (p > hi) p -= 12;
-                    while (p < lo) p += 12;
-                    const Chord& c = chordAt (barStart + rhy[j].pos);
-                    if (rhy[j].strong && (isAvoidNote (pcMod (p), c) || rhy[j].len >= 1.0) && ! c.hasPc (p))
-                        p = nearestChordTone (c, p, lo, hi);
-                    pitches[j] = p;
-                }
-            }
-            else
-            {
-                // Pass 1: strong notes = chord tones following a contour
-                int near = prev;
-                for (size_t j = 0; j < rhy.size(); ++j)
-                {
-                    if (! rhy[j].strong) continue;
-                    double t = barStart + rhy[j].pos;
-                    // anticipation: a long note just before a chord change takes the next chord
-                    const Chord* c = &chordAt (t);
-                    const Chord& after = chordAt (t + 0.5);
-                    if (&after != c && rhy[j].len > 0.5) c = &after;
-                    const bool stable = lastBar && j + 1 == rhy.size();
-                    int p = pickChordTone (*c, near, dir, lo, hi, rm, stable);
-                    pitches[j] = p;
-                    near = p;
-                    if (near > hi - 3) dir = -1;
-                    if (near < lo + 3) dir = 1;
-                }
-                // Pass 2: weak notes walk toward the next strong note
-                int last = prev;
-                for (size_t j = 0; j < rhy.size(); ++j)
-                {
-                    if (pitches[j] >= 0) { last = pitches[j]; continue; }
-                    int nextStrong = -1;
-                    for (size_t q = j + 1; q < rhy.size(); ++q)
-                        if (pitches[q] >= 0) { nextStrong = pitches[q]; break; }
-
-                    int p;
-                    const bool beforeStrong = (j + 1 < rhy.size() && pitches[j + 1] >= 0);
-                    const double uc = rm.uniform(), un = rm.uniform(), ul = rm.uniform();
-                    if (nextStrong >= 0 && beforeStrong && uc < st.chrom * (0.4 + k))
-                    {
-                        p = nextStrong + (un < 0.7 ? -1 : 1); // chromatic approach
-                        if (p == last) p = sm.step (last, nextStrong > last ? 1 : -1);
-                    }
-                    else if (nextStrong >= 0)
-                    {
-                        int diff = nextStrong - last;
-                        if (std::abs (diff) <= 1) p = sm.step (last, un < 0.5 ? 1 : -1);
-                        else p = sm.step (last, (diff > 0 ? 1 : -1) * ((std::abs (diff) > 5 && ul < 0.4) ? 2 : 1));
-                    }
-                    else
-                    {
-                        p = (ul < 0.15) ? last : sm.step (last, dir * (un < 0.75 ? 1 : 2));
-                    }
-                    if (p > hi) p = sm.step (last, -1);
-                    if (p < lo) p = sm.step (last, 1);
-                    const Chord& c = chordAt (barStart + rhy[j].pos);
-                    if (rhy[j].len >= 0.5 && isAvoidNote (pcMod (p), c))
-                        p = sm.step (p, -1);
-                    pitches[j] = p;
-                    last = p;
-                }
-                // remember the shape for later repeats
-                std::vector<int> shape;
-                const int baseIdx = sm.indexOf (pitches[0]);
-                for (int p : pitches) shape.push_back (sm.indexOf (p) - baseIdx);
-                if (! motifs.count (id)) { motifs[id] = shape; motifFirst[id] = pitches[0]; }
-            }
-
-            for (size_t j = 0; j < rhy.size(); ++j)
-            {
-                if (pitches[j] < 0) continue;
-                NoteEvent e;
-                e.pitch = pitches[j];
-                e.start = barStart + rhy[j].pos;
-                e.length = std::max (0.12, rhy[j].len * 0.92);
-                const double frac = rhy[j].pos - std::floor (rhy[j].pos);
-                e.velocity = rhy[j].strong ? 96 : 80;
-                if (frac == 0.25 || frac == 0.75) e.velocity -= 6;
-                pat.melody.push_back (e);
-                prev = pitches[j];
-            }
-        }
-
-        // Clean-up: a held note must never rub against the chord it sits on
-        // (pushed chords sound a little early, so check both sides of a change).
-        for (auto& e : pat.melody)
-        {
-            if (e.length < 0.4) continue;
-            const Chord& a = chordAt (e.start);
-            const Chord& b = chordAt (e.start + std::min (e.length, 0.6));
-            const Chord& main = (e.length > 0.6 && &a != &b) ? b : a;
-            if (isAvoidNote (pcMod (e.pitch), a) || isAvoidNote (pcMod (e.pitch), b))
-            {
-                // prefer a tone of the main chord that is also fine over the other one
-                int fixed = -1;
-                for (int d = 0; d < 12 && fixed < 0; ++d)
-                    for (int p : { e.pitch - d, e.pitch + d })
-                        if (p >= lo && p <= hi && main.hasPc (p)
-                            && ! isAvoidNote (pcMod (p), a) && ! isAvoidNote (pcMod (p), b)) { fixed = p; break; }
-                e.pitch = fixed >= 0 ? fixed : nearestChordTone (main, e.pitch, lo, hi);
-            }
-        }
-    }
+    generateMelody (s, st, pat, rm);
 
     //==========================================================================
-    // 7. Feel
-    applyFeel (pat.chordNotes, s.swing, s.humanize * 0.6, rh);
-    applyFeel (pat.bassNotes, s.swing, s.humanize * 0.5, rh);
-    applyFeel (pat.melody, s.swing, s.humanize, rh);
+    // 7. Feel (swing + humanize)
+    applyFeel (pat.chordNotes, s.swing, s.humanize, { 0.030, 0.010, 0.045, 16.0, 0.05 }, rh);
+    applyFeel (pat.bassNotes,  s.swing, s.humanize, { 0.020, 0.010, 0.000, 10.0, 0.05 }, rh);
+    applyFeel (pat.melody,     s.swing, s.humanize, { 0.025, 0.035, 0.000, 18.0, 0.10 }, rh);
 
     // keep the melody strictly monophonic
     for (size_t i = 0; i + 1 < pat.melody.size(); ++i)
@@ -856,4 +1129,66 @@ Pattern generate (const Settings& in)
 
     return pat;
 }
+const char* melodyModeName (int m)
+{
+    static const char* n[] = { "Topline", "Lead", "Riff" };
+    return n[std::clamp (m, 0, 2)];
+}
+
+static std::string roman (int degree, const Chord& c, int keyPc)
+{
+    static const char* R[] = { "I", "II", "III", "IV", "V", "VI", "VII" };
+    static const int majorIvs[] = { 0, 2, 4, 5, 7, 9, 11 };
+    std::string r = R[std::clamp (degree, 0, 6)];
+    if (c.has (3) && ! c.has (4))
+        for (auto& ch : r) ch = (char) std::tolower ((unsigned char) ch);
+    const int diff = pcMod (pcMod (c.root - keyPc) - majorIvs[std::clamp (degree, 0, 6)] + 6) - 6;
+    if (diff == -1) r = "b" + r;
+    if (diff == 1)  r = "#" + r;
+    if (c.isDiminished()) r += "\xc2\xb0";
+    return r;
+}
+
+std::vector<ChordOption> chordOptions (const Settings& s, const Pattern& p, int slotIndex)
+{
+    std::vector<ChordOption> out;
+    if (slotIndex < 0 || slotIndex >= (int) p.chords.size()) return out;
+    const double start = p.chords[(size_t) slotIndex].start;
+    const Chord& next = p.chords[(size_t) ((slotIndex + 1) % (int) p.chords.size())].chord;
+    const bool flats = p.useFlats;
+
+    auto addFamily = [&] (const std::string& group, int kind, int scale)
+    {
+        for (int d = 0; d < 7; ++d)
+        {
+            const Chord base = diatonicChord (s.key, scale, d, extFromVariant (0));
+            const std::string sub = group + "|" + roman (d, base, s.key) + "   " + base.name (flats);
+            std::vector<std::string> seen;
+            for (int v : { 0, 1, 2, 3, 4 })
+            {
+                ChordOverride ov { start, kind, d, v };
+                const Chord c = buildOverride (s, ov, next);
+                const std::string name = c.name (flats);
+                if (std::find (seen.begin(), seen.end(), name) != seen.end()) continue;
+                seen.push_back (name);
+                out.push_back ({ sub, name, ov });
+            }
+        }
+    };
+
+    addFamily ("In key", OverrideDiatonic, s.scale);
+    addFamily (scaleIsMinorish (s.scale) ? "Borrowed (major)" : "Borrowed (minor)", OverrideBorrowed,
+               scaleIsMinorish (s.scale) ? Major : Minor);
+
+    const std::string nextName = next.name (flats);
+    for (int v : { 0, 1, 2 })
+    {
+        ChordOverride ov { start, OverrideSecondaryDominant, 0, v };
+        out.push_back ({ "Colour", buildOverride (s, ov, next).name (flats) + "   (V of " + nextName + ")", ov });
+    }
+    ChordOverride tri { start, OverrideTritoneSub, 0, 0 };
+    out.push_back ({ "Colour", buildOverride (s, tri, next).name (flats) + "   (tritone sub into " + nextName + ")", tri });
+    return out;
+}
 } // namespace nocturne
+

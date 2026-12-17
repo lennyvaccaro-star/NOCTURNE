@@ -19,26 +19,35 @@ juce::File writeMidiFile (const Pattern& p, int parts, double bpm, const juce::F
     juce::MidiFile mf;
     mf.setTicksPerQuarterNote (960);
 
-    struct Part { int flag; const std::vector<NoteEvent>* notes; int channel; const char* name; };
-    const Part all[] = {
-        { PartChords, &p.chordNotes, 1, "NOCTURNE Chords" },
-        { PartBass,   &p.bassNotes,  3, "NOCTURNE Bass" },
-        { PartMelody, &p.melody,     2, "NOCTURNE Melody" },
-    };
+    // Chords and bass live in ONE track (same channel), the melody in its own track.
+    struct Track { std::vector<const std::vector<NoteEvent>*> lists; int channel; const char* name; };
+    std::vector<Track> tracks;
+    if ((parts & (PartChords | PartBass)) != 0)
+    {
+        Track t { {}, 1, "NOCTURNE Chords" };
+        if (parts & PartChords) t.lists.push_back (&p.chordNotes);
+        if (parts & PartBass)   t.lists.push_back (&p.bassNotes);
+        tracks.push_back (t);
+    }
+    if (parts & PartMelody)
+        tracks.push_back ({ { &p.melody }, 2, "NOCTURNE Melody" });
 
     bool first = true;
-    for (const auto& part : all)
+    for (const auto& tr : tracks)
     {
-        if ((parts & part.flag) == 0 || part.notes->empty()) continue;
+        bool any = false;
+        for (auto* l : tr.lists) any = any || ! l->empty();
+        if (! any) continue;
+
         juce::MidiMessageSequence seq;
-        seq.addEvent (juce::MidiMessage::textMetaEvent (3, part.name), 0);
+        seq.addEvent (juce::MidiMessage::textMetaEvent (3, tr.name), 0);
         if (first)
         {
             seq.addEvent (juce::MidiMessage::tempoMetaEvent ((int) std::round (60000000.0 / juce::jmax (20.0, bpm))), 0);
             seq.addEvent (juce::MidiMessage::timeSignatureMetaEvent (4, 4), 0);
             first = false;
         }
-        addNotes (seq, *part.notes, part.channel);
+        for (auto* l : tr.lists) addNotes (seq, *l, tr.channel);
         seq.addEvent (juce::MidiMessage::endOfTrack(), p.lengthBeats * 960.0);
         seq.updateMatchedPairs();
         mf.addTrack (seq);
@@ -55,7 +64,7 @@ juce::File writeMidiFile (const Pattern& p, int parts, double bpm, const juce::F
 
 juce::String exportFileName (const Pattern& p, int parts, int style, double bpm)
 {
-    juce::String what = parts == PartChords ? "Chords" : parts == PartMelody ? "Melody" : parts == PartBass ? "Bass" : "Full";
+    juce::String what = (parts & PartMelody) == 0 ? "Chords" : (parts == PartMelody ? "Melody" : "Full");
     juce::String key = juce::String (p.keyName).replace (" Harmonic Minor", "m-harm").replace (" Melodic Minor", "m-mel")
                                                .replace (" Major", "").replace (" Minor", "m").replace (" ", "-");
     juce::String st = juce::String (styleName (style)).removeCharacters (" /-");

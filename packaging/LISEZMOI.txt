@@ -10,4 +10,5 @@ DANS FL STUDIO
 - PLAY écoute le motif avec le petit piano intégré (même quand FL est à l'arrêt).
 - Glisse les tuiles CHORDS / MELODY / ALL dans la playlist ou dans le piano roll d'un autre instrument.
 - Pour piloter un autre instrument en direct : fenêtre du plugin > roue dentée > réglage "Output port" (ex. 1),
-  puis met le même "Input port" sur l'instrument cible. Canaux : accords = 1, mélodie = 2, basse = 3.
+  puis met le même "Input port" sur l'instrument cible. Canaux : accords + basse = 1, mélodie = 2.
+- Clic sur le nom d'un accord pour le remplacer (optionnel).

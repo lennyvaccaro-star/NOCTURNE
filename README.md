@@ -14,15 +14,17 @@ forts, approches chromatiques, motifs qui reviennent).
 | **Style** | Late Night R&B, Neo-Soul, Trap Soul, Gospel, Jazz, Bossa, Pop / Afro, Cinematic |
 | **Bars / Chords per bar** | 2, 4 ou 8 mesures · 1, 2 accords par mesure ou mixte |
 | **Rhythm** | Sustain, Push (anticipations), Pulse (3-3-2), Comp |
+| **Melody** | Topline (ligne chantable), Lead (hook synthé / piano), Riff (arpège qui tourne) |
 | **Complexity** | de simple (triades, add9) à très riche (extensions + substitutions) |
-| **Density / Swing / Humanize** | nombre de notes de la mélodie, swing en 16e, timing / vélocité / strum |
+| **Density / Swing / Humanize** | nombre de notes de la mélodie · swing en croches et doubles (jusqu'au ternaire) · jeu « laid back » + départs, vélocités et durées aléatoires (nouveau tirage à chaque mouvement du bouton) |
 | **New chords / New melody / Undo** | régénère une partie sans toucher l'autre |
+| **Clic sur un accord** | (optionnel) remplacer un accord : accords de la gamme et variantes, emprunts, dominante secondaire, sub tritonique — la mélodie se recale |
 
 Changer la tonalité, la gamme ou un bouton garde la même « idée » : seuls les boutons *New* tirent une nouvelle idée.
 
 ## Sortie
-- **MIDI out** : accords canal 1, mélodie canal 2, basse canal 3 (synchro sur le tempo de l'hôte).
-- **Glisser-déposer** des tuiles CHORDS / MELODY / ALL directement dans FL Studio.
+- **MIDI out** : accords + basse canal 1, mélodie canal 2 (synchro sur le tempo de l'hôte).
+- **Glisser-déposer** des tuiles CHORDS (accords + basse dans un seul MIDI) / MELODY / ALL directement dans FL Studio.
 - **SAVE .MID** pour enregistrer un fichier.
 - **PLAY + SOUND** : écoute immédiate avec le piano intégré.
 

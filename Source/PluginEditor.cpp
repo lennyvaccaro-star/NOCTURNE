@@ -70,6 +70,8 @@ NocturneEditor::NocturneEditor (NocturneProcessor& p) : AudioProcessorEditor (p)
     setupCombo (barsBox, "bars", "BARS");
     setupCombo (rateBox, "rate", "CHORDS / BAR");
     setupCombo (rhythmBox, "rhythm", "RHYTHM");
+    setupCombo (melodyBox, "melodyMode", "MELODY");
+    melodyBox.box.setTooltip ("Topline = singable line, Lead = synth / keys hook, Riff = looping arp");
 
     auto setupKnob = [this] (Knob& k, const juce::String& paramId, const juce::String& title, juce::Colour accent)
     {
@@ -97,6 +99,8 @@ NocturneEditor::NocturneEditor (NocturneProcessor& p) : AudioProcessorEditor (p)
     humanize.slider.setTooltip ("Timing, velocity and chord roll");
 
     addAndMakeVisible (roll);
+    roll.setTooltip ("Click a chord name to swap it (optional)");
+    roll.onChordClicked = [this] (int slot, juce::Rectangle<int> area) { showChordMenu (slot, area); };
 
     // header
     playButton.setColour (juce::TextButton::buttonOnColourId, Colours::pink);
@@ -191,6 +195,68 @@ juce::File NocturneEditor::exportFile (int parts)
     return writeMidiFile (*pat, parts, proc.getBpm(), f);
 }
 
+void NocturneEditor::showChordMenu (int slot, juce::Rectangle<int> screenArea)
+{
+    auto pat = proc.getPattern();
+    if (! pat || slot < 0 || slot >= (int) pat->chords.size()) return;
+    const auto settings = proc.currentSettings();
+    const auto opts = chordOptions (settings, *pat, slot);
+    const auto& current = pat->chords[(size_t) slot];
+    const double start = current.start;
+    const int resetId = 100000;
+
+    // build "Group|Sub" -> nested menus, keeping the order
+    struct Sub { juce::String name; juce::PopupMenu menu; };
+    struct Top { juce::String name; juce::PopupMenu items; std::vector<Sub> subs; };
+    std::vector<Top> tops;
+    auto findTop = [&tops] (const juce::String& n) -> Top& {
+        for (auto& t : tops) if (t.name == n) return t;
+        tops.push_back ({ n, {}, {} });
+        return tops.back();
+    };
+
+    for (int i = 0; i < (int) opts.size(); ++i)
+    {
+        const auto group = juce::String::fromUTF8 (opts[(size_t) i].group.c_str());
+        const auto label = juce::String::fromUTF8 (opts[(size_t) i].label.c_str());
+        const bool tick = label == juce::String::fromUTF8 (current.name.c_str());
+        auto& top = findTop (group.upToFirstOccurrenceOf ("|", false, false));
+        if (group.contains ("|"))
+        {
+            const auto subName = group.fromFirstOccurrenceOf ("|", false, false);
+            Sub* sub = nullptr;
+            for (auto& sb : top.subs) if (sb.name == subName) sub = &sb;
+            if (sub == nullptr) { top.subs.push_back ({ subName, {} }); sub = &top.subs.back(); }
+            sub->menu.addItem (i + 1, label, true, tick);
+        }
+        else
+            top.items.addItem (i + 1, label, true, tick);
+    }
+
+    juce::PopupMenu menu;
+    menu.addSectionHeader ("Swap " + juce::String::fromUTF8 (current.name.c_str()));
+    for (auto& t : tops)
+    {
+        juce::PopupMenu m = t.items;
+        for (auto& sb : t.subs) m.addSubMenu (sb.name, sb.menu);
+        menu.addSubMenu (t.name, m);
+    }
+    if (current.edited)
+    {
+        menu.addSeparator();
+        menu.addItem (resetId, "Back to the generated chord");
+    }
+
+    juce::Component::SafePointer<NocturneEditor> safe (this);
+    menu.showMenuAsync (juce::PopupMenu::Options().withTargetScreenArea (screenArea).withMinimumWidth (220),
+                        [safe, opts, start, resetId] (int result)
+                        {
+                            if (safe == nullptr || result == 0) return;
+                            if (result == resetId) safe->proc.resetChordOverride (start);
+                            else if (result > 0 && result <= (int) opts.size()) safe->proc.setChordOverride (opts[(size_t) result - 1].ov);
+                        });
+}
+
 void NocturneEditor::refreshFromPattern()
 {
     roll.setPattern (proc.getPattern());
@@ -248,7 +314,8 @@ void NocturneEditor::resized()
 
     // selectors
     struct Col { LabeledCombo* c; int w; };
-    const Col cols[] = { { &keyBox, 96 }, { &scaleBox, 168 }, { &styleBox, 184 }, { &barsBox, 84 }, { &rateBox, 136 }, { &rhythmBox, 136 } };
+    const Col cols[] = { { &keyBox, 90 }, { &scaleBox, 150 }, { &styleBox, 170 }, { &barsBox, 76 },
+                         { &rateBox, 116 }, { &rhythmBox, 116 }, { &melodyBox, 130 } };
     int x = 28;
     for (auto& c : cols)
     {

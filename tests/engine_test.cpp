@@ -42,7 +42,7 @@ static void checkPattern (const Pattern& p, const Settings& s)
     CHECK (total == 0 || avoid * 4 <= total, "too many avoid notes %d/%d (style %d)", avoid, total, s.style);
 }
 
-int main (int argc, char** argv)
+int main (int argc, char**)
 {
     const bool verbose = argc > 1;
     for (int style = 0; style < NumStyles; ++style)
@@ -73,6 +73,7 @@ int main (int argc, char** argv)
                 for (int rate = 0; rate < NumChordRates; ++rate)
                     for (int rh = 0; rh < NumChordRhythms; ++rh)
                         for (uint32_t seed = 1; seed <= 6; ++seed)
+                        for (int mode = 0; mode < NumMelodyModes; ++mode)
                         {
                             Settings s;
                             s.style = style; s.scale = scale; s.bars = bars; s.chordRate = rate; s.chordRhythm = rh;
@@ -80,10 +81,44 @@ int main (int argc, char** argv)
                             s.complexity = (seed % 3) * 0.5; s.density = (seed % 4) / 3.0;
                             s.swing = (seed % 2) * 0.6; s.humanize = 0.4; s.bass = seed % 2;
                             s.melodyOctave = 3 + (int) seed % 3;
-                            s.chordSeed = seed * 31; s.melodySeed = seed * 17;
+                            s.chordSeed = seed * 31; s.melodySeed = seed * 17; s.melodyMode = mode; s.humanizeSeed = seed;
                             checkPattern (generate (s), s);
                             ++count;
                         }
+
+    // melody shape statistics per mode (big leaps, range, notes per bar)
+    for (int mode = 0; mode < NumMelodyModes; ++mode)
+    {
+        int notes = 0, bigLeaps = 0, steps = 0, intervals = 0, minP = 127, maxP = 0;
+        for (uint32_t seed = 1; seed <= 200; ++seed)
+        {
+            Settings s; s.melodyMode = mode; s.melodySeed = seed; s.chordSeed = seed * 7; s.style = (int) seed % NumStyles;
+            auto p = generate (s);
+            notes += (int) p.melody.size();
+            for (size_t i = 1; i < p.melody.size(); ++i)
+            {
+                int d = std::abs (p.melody[i].pitch - p.melody[i - 1].pitch);
+                ++intervals; if (d > 7) ++bigLeaps; if (d <= 2) ++steps;
+            }
+            for (auto& m : p.melody) { minP = std::min (minP, m.pitch); maxP = std::max (maxP, m.pitch); }
+        }
+        std::printf ("%-8s notes/bar %.1f | steps %.0f%% | leaps>5th %.1f%% | range %d-%d\n", melodyModeName (mode),
+                     notes / 800.0, 100.0 * steps / intervals, 100.0 * bigLeaps / intervals, minP, maxP);
+    }
+
+    // chord overrides
+    {
+        Settings s; s.chordSeed = 3; s.melodySeed = 4;
+        auto p = generate (s);
+        auto opts = chordOptions (s, p, 1);
+        CHECK (opts.size() > 20, "too few chord options");
+        s.overrides.push_back (opts[3].ov);
+        auto q = generate (s);
+        CHECK (q.chords[1].edited, "override not applied");
+        std::printf ("override slot 1: %s -> %s (%zu options)\n", p.chords[1].name.c_str(), q.chords[1].name.c_str(), opts.size());
+        s.key = 5; auto t = generate (s);
+        CHECK (t.chords[1].edited, "override lost on transpose");
+    }
 
     // determinism
     Settings s; s.chordSeed = 42; s.melodySeed = 9;

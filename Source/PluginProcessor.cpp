@@ -7,11 +7,11 @@ namespace ID
 {
     static const juce::String key = "key", scale = "scale", style = "style", bars = "bars", rate = "rate",
                               rhythm = "rhythm", complexity = "complexity", density = "density", swing = "swing",
-                              humanize = "humanize", octave = "octave", outChords = "outChords", outBass = "outBass",
+                              humanize = "humanize", octave = "octave", melodyMode = "melodyMode", outChords = "outChords", outBass = "outBass",
                               outMelody = "outMelody", preview = "preview", previewVol = "previewVol";
 }
 
-static const int kChannelChords = 1, kChannelMelody = 2, kChannelBass = 3;
+static const int kChannelChords = 1, kChannelMelody = 2, kChannelBass = 1; // bass travels with the chords
 
 //==============================================================================
 juce::AudioProcessorValueTreeState::ParameterLayout NocturneProcessor::createLayout()
@@ -25,6 +25,8 @@ juce::AudioProcessorValueTreeState::ParameterLayout NocturneProcessor::createLay
     for (int i = 0; i < NumStyles; ++i)       styles.add (styleName (i));
     for (int i = 0; i < NumChordRates; ++i)   rates.add (chordRateName (i));
     for (int i = 0; i < NumChordRhythms; ++i) rhythms.add (chordRhythmName (i));
+    StringArray melodyModes;
+    for (int i = 0; i < NumMelodyModes; ++i)  melodyModes.add (melodyModeName (i));
 
     auto pct = AudioParameterFloatAttributes().withStringFromValueFunction ([] (float v, int) { return String (roundToInt (v * 100)) + "%"; });
 
@@ -39,6 +41,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout NocturneProcessor::createLay
     l.add (std::make_unique<AudioParameterFloat> (ParameterID { ID::swing, 1 }, "Swing", NormalisableRange<float> (0, 1), 0.0f, pct));
     l.add (std::make_unique<AudioParameterFloat> (ParameterID { ID::humanize, 1 }, "Humanize", NormalisableRange<float> (0, 1), 0.3f, pct));
     l.add (std::make_unique<AudioParameterInt> (ParameterID { ID::octave, 1 }, "Melody octave", 3, 6, 5));
+    l.add (std::make_unique<AudioParameterChoice> (ParameterID { ID::melodyMode, 1 }, "Melody", melodyModes, 0));
     l.add (std::make_unique<AudioParameterBool> (ParameterID { ID::outChords, 1 }, "Out chords", true));
     l.add (std::make_unique<AudioParameterBool> (ParameterID { ID::outBass, 1 }, "Bass", true));
     l.add (std::make_unique<AudioParameterBool> (ParameterID { ID::outMelody, 1 }, "Out melody", true));
@@ -68,6 +71,7 @@ NocturneProcessor::NocturneProcessor()
 
     chordSeed = randomSeed();
     melodySeed = randomSeed();
+    humanizeSeed.store (randomSeed());
     regenerate();
 }
 
@@ -104,8 +108,11 @@ Settings NocturneProcessor::currentSettings() const
     s.humanize = val (ID::humanize);
     s.melodyOctave = idx (ID::octave);
     s.bass = val (ID::outBass) > 0.5;
+    s.melodyMode = idx (ID::melodyMode);
     s.chordSeed = chordSeed;
     s.melodySeed = melodySeed;
+    s.humanizeSeed = humanizeSeed.load();
+    s.overrides = overrides;
     return s;
 }
 
@@ -131,21 +138,46 @@ void NocturneProcessor::regenerate()
 
 void NocturneProcessor::pushHistory()
 {
-    history.push_back ({ chordSeed, melodySeed });
+    history.push_back ({ chordSeed, melodySeed, overrides });
     if (history.size() > 64) history.erase (history.begin());
 }
 
-void NocturneProcessor::newChords() { pushHistory(); chordSeed = randomSeed(); regenerate(); }
+// NEW CHORDS / NEW ALL start a fresh progression (hand-picked chords are dropped);
+// NEW MELODY keeps the chords exactly as they are.
+void NocturneProcessor::newChords() { pushHistory(); chordSeed = randomSeed(); overrides.clear(); regenerate(); }
 void NocturneProcessor::newMelody() { pushHistory(); melodySeed = randomSeed(); regenerate(); }
-void NocturneProcessor::newAll()    { pushHistory(); chordSeed = randomSeed(); melodySeed = randomSeed(); regenerate(); }
+void NocturneProcessor::newAll()    { pushHistory(); chordSeed = randomSeed(); melodySeed = randomSeed(); overrides.clear(); regenerate(); }
 
 void NocturneProcessor::undo()
 {
     if (history.empty()) return;
-    chordSeed = history.back().first;
-    melodySeed = history.back().second;
+    chordSeed = history.back().chordSeed;
+    melodySeed = history.back().melodySeed;
+    overrides = history.back().overrides;
     history.pop_back();
     regenerate();
+}
+
+void NocturneProcessor::setChordOverride (const ChordOverride& ov)
+{
+    pushHistory();
+    clearChordOverride (ov.start);
+    overrides.push_back (ov);
+    regenerate();
+}
+
+void NocturneProcessor::resetChordOverride (double start)
+{
+    pushHistory();
+    clearChordOverride (start);
+    regenerate();
+}
+
+void NocturneProcessor::clearChordOverride (double start)
+{
+    overrides.erase (std::remove_if (overrides.begin(), overrides.end(),
+                                     [start] (const ChordOverride& o) { return std::abs (o.start - start) < 1.0e-6; }),
+                     overrides.end());
 }
 
 void NocturneProcessor::setPreviewPlaying (bool shouldPlay)
@@ -297,6 +329,18 @@ void NocturneProcessor::getStateInformation (juce::MemoryBlock& destData)
     auto state = apvts.copyState();
     state.setProperty ("chordSeed", (juce::int64) chordSeed, nullptr);
     state.setProperty ("melodySeed", (juce::int64) melodySeed, nullptr);
+    state.removeChild (state.getChildWithName ("Overrides"), nullptr);
+    juce::ValueTree ovs ("Overrides");
+    for (const auto& o : overrides)
+    {
+        juce::ValueTree t ("Ov");
+        t.setProperty ("start", o.start, nullptr);
+        t.setProperty ("kind", o.kind, nullptr);
+        t.setProperty ("degree", o.degree, nullptr);
+        t.setProperty ("variant", o.variant, nullptr);
+        ovs.appendChild (t, nullptr);
+    }
+    state.appendChild (ovs, nullptr);
     if (auto xml = state.createXml())
         copyXmlToBinary (*xml, destData);
 }
@@ -310,6 +354,10 @@ void NocturneProcessor::setStateInformation (const void* data, int sizeInBytes)
         {
             chordSeed = (uint32_t) (juce::int64) tree.getProperty ("chordSeed", (juce::int64) chordSeed);
             melodySeed = (uint32_t) (juce::int64) tree.getProperty ("melodySeed", (juce::int64) melodySeed);
+            overrides.clear();
+            for (auto t : tree.getChildWithName ("Overrides"))
+                overrides.push_back ({ (double) t.getProperty ("start"), (int) t.getProperty ("kind"),
+                                       (int) t.getProperty ("degree"), (int) t.getProperty ("variant") });
             apvts.replaceState (tree);
             triggerAsyncUpdate();
         }

@@ -21,6 +21,45 @@ void PianoRollView::setVisibleParts (bool c, bool b, bool m)
     }
 }
 
+juce::Rectangle<float> PianoRollView::nameArea (int slot) const
+{
+    if (pattern == nullptr || slot < 0 || slot >= (int) pattern->chords.size()) return {};
+    auto inner = getLocalBounds().toFloat().reduced (14.0f, 10.0f);
+    auto strip = inner.removeFromTop (30.0f);
+    inner.removeFromTop (6.0f);
+    inner.removeFromLeft (28.0f);
+    const float beatW = inner.getWidth() / (float) pattern->lengthBeats;
+    const auto& c = pattern->chords[(size_t) slot];
+    return { inner.getX() + (float) c.start * beatW + 2.0f, strip.getY(), (float) c.length * beatW - 4.0f, strip.getHeight() };
+}
+
+int PianoRollView::slotAt (juce::Point<float> p) const
+{
+    if (pattern == nullptr) return -1;
+    for (int i = 0; i < (int) pattern->chords.size(); ++i)
+        if (nameArea (i).contains (p)) return i;
+    return -1;
+}
+
+void PianoRollView::mouseMove (const juce::MouseEvent& e)
+{
+    const int s = slotAt (e.position);
+    if (s != hoverSlot) { hoverSlot = s; repaint(); }
+    setMouseCursor (s >= 0 ? juce::MouseCursor::PointingHandCursor : juce::MouseCursor::NormalCursor);
+}
+
+void PianoRollView::mouseExit (const juce::MouseEvent&)
+{
+    if (hoverSlot >= 0) { hoverSlot = -1; repaint(); }
+}
+
+void PianoRollView::mouseDown (const juce::MouseEvent& e)
+{
+    const int s = slotAt (e.position);
+    if (s >= 0 && onChordClicked)
+        onChordClicked (s, localAreaToGlobal (nameArea (s).toNearestInt()));
+}
+
 void PianoRollView::paint (juce::Graphics& g)
 {
     auto area = getLocalBounds().toFloat();
@@ -80,12 +119,23 @@ void PianoRollView::paint (juce::Graphics& g)
         g.drawVerticalLine ((int) xOf (b), roll.getY(), roll.getBottom());
     }
 
-    // chord names
-    for (const auto& c : p.chords)
+    // chord names (clickable)
+    for (int ci = 0; ci < (int) p.chords.size(); ++ci)
     {
+        const auto& c = p.chords[(size_t) ci];
         auto r = juce::Rectangle<float> (xOf (c.start) + 2.0f, nameStrip.getY(), (float) c.length * beatW - 4.0f, nameStrip.getHeight());
-        g.setColour (Colours::panelHi);
+        g.setColour (ci == hoverSlot ? Colours::panelHi.brighter (0.12f) : Colours::panelHi);
         g.fillRoundedRectangle (r, 8.0f);
+        if (ci == hoverSlot)
+        {
+            g.setColour (Colours::lavender.withAlpha (0.7f));
+            g.drawRoundedRectangle (r, 8.0f, 1.0f);
+        }
+        if (c.edited)
+        {
+            g.setColour (Colours::pink);
+            g.fillEllipse (r.getX() + 8.0f, r.getCentreY() - 3.0f, 6.0f, 6.0f);
+        }
         g.setColour (showChords ? Colours::text : Colours::dim);
         float fs = 14.0f;
         while (fs > 9.0f && juce::GlyphArrangement::getStringWidth (uiFont (fs, true), c.name) > r.getWidth() - 8.0f) fs -= 0.5f;

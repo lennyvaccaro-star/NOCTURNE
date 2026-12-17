@@ -59,7 +59,8 @@ private:
         std::unique_ptr<APVTS::SliderAttachment> att;
     };
 
-    LabeledCombo keyBox, scaleBox, styleBox, barsBox, rateBox, rhythmBox;
+    LabeledCombo keyBox, scaleBox, styleBox, barsBox, rateBox, rhythmBox, melodyBox;
+    void showChordMenu (int slot, juce::Rectangle<int> screenArea);
     Knob complexity, density, swing, humanize, octave, volume;
 
     nocturne::PianoRollView roll;

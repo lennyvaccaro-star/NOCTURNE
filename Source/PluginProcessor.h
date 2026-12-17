@@ -49,6 +49,11 @@ public:
     void undo();
     bool canUndo() const { return ! history.empty(); }
 
+    // hand-picked chords (optional)
+    void setChordOverride (const nocturne::ChordOverride& ov);
+    void clearChordOverride (double start);
+    void resetChordOverride (double start);   // back to the generated chord (undoable)
+
     void setPreviewPlaying (bool shouldPlay);
     bool isPreviewPlaying() const { return previewPlaying.load(); }
     double getPlayheadBeat() const { return playheadBeat.load(); }  // -1 when stopped
@@ -58,14 +63,21 @@ public:
 
 private:
     static juce::AudioProcessorValueTreeState::ParameterLayout createLayout();
-    void parameterChanged (const juce::String&, float) override { triggerAsyncUpdate(); }
+    void parameterChanged (const juce::String& id, float) override
+    {
+        if (id == "humanize") humanizeSeed.store (randomSeed()); // a new roll of the dice each time
+        triggerAsyncUpdate();
+    }
     void handleAsyncUpdate() override { regenerate(); }
     void regenerate();
     void pushHistory();
     static uint32_t randomSeed();
 
     uint32_t chordSeed = 1, melodySeed = 1;
-    std::vector<std::pair<uint32_t, uint32_t>> history;
+    std::atomic<uint32_t> humanizeSeed { 1 };
+    std::vector<nocturne::ChordOverride> overrides;
+    struct Snapshot { uint32_t chordSeed, melodySeed; std::vector<nocturne::ChordOverride> overrides; };
+    std::vector<Snapshot> history;
 
     std::shared_ptr<const nocturne::Pattern> pattern;               // message thread
     std::vector<std::shared_ptr<const nocturne::Pattern>> retired;  // freed on the message thread only
