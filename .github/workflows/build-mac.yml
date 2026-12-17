@@ -1,0 +1,52 @@
+name: Build macOS
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure (universal: Apple Silicon + Intel)
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
+
+      - name: Engine tests
+        run: |
+          cmake --build build --target nocturne_engine_test -j 4
+          ./build/nocturne_engine_test | tail -3
+
+      - name: Build plugin (VST3 + AU)
+        run: cmake --build build --target Nocturne_VST3 Nocturne_AU -j 4
+
+      - name: Package
+        run: |
+          set -e
+          OUT=dist/NOCTURNE
+          mkdir -p "$OUT"
+          cp -R build/Nocturne_artefacts/Release/VST3/NOCTURNE.vst3 "$OUT/"
+          cp -R build/Nocturne_artefacts/Release/AU/NOCTURNE.component "$OUT/"
+          codesign --force --deep -s - "$OUT/NOCTURNE.vst3"
+          codesign --force --deep -s - "$OUT/NOCTURNE.component"
+          cp packaging/Installer\ NOCTURNE.command "$OUT/"
+          chmod +x "$OUT/Installer NOCTURNE.command"
+          cp packaging/LISEZMOI.txt "$OUT/"
+          cd dist && ditto -c -k --keepParent NOCTURNE NOCTURNE-macOS.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NOCTURNE-macOS
+          path: dist/NOCTURNE-macOS.zip
+
+      - name: Release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/NOCTURNE-macOS.zip

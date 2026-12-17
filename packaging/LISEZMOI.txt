@@ -1,0 +1,13 @@
+NOCTURNE - générateur MIDI d'accords et de mélodies (by LE2NY / VELOURS)
+
+INSTALLATION
+1. Clic droit sur "Installer NOCTURNE.command" > Ouvrir (la première fois macOS demande confirmation).
+2. Relance FL Studio > Options > Manage plugins > Find plugins.
+3. NOCTURNE apparaît dans les générateurs (Instrument).
+
+DANS FL STUDIO
+- Charge NOCTURNE comme instrument dans le Channel Rack.
+- PLAY écoute le motif avec le petit piano intégré (même quand FL est à l'arrêt).
+- Glisse les tuiles CHORDS / MELODY / ALL dans la playlist ou dans le piano roll d'un autre instrument.
+- Pour piloter un autre instrument en direct : fenêtre du plugin > roue dentée > réglage "Output port" (ex. 1),
+  puis met le même "Input port" sur l'instrument cible. Canaux : accords = 1, mélodie = 2, basse = 3.
